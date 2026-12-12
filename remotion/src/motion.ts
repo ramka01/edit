@@ -8,8 +8,9 @@ export const OUT_EXPO = Easing.bezier(0.16, 1, 0.3, 1);
 export const IN_EXPO = (u: number) => 1 - OUT_EXPO(1 - u);
 
 export const SPRING = {damping: 13, stiffness: 190, mass: 0.8};
-// stiffer spring for the beat shakes: push -> elastic rebound -> settled in ~12 frames
-export const SHAKE_SPRING = {damping: 12, stiffness: 900, mass: 0.6};
+// beat shakes use the same spring: smooth push peaking ~6 frames after the beat, a smooth glide
+// back and one soft overshoot (~14 %), matching the camera motion measured in the reference
+export const SHAKE_SPRING = SPRING;
 
 export type Cam = {x: number; y: number; z: number; rx: number; ry: number; rz: number};
 export const ZERO: Cam = {x: 0, y: 0, z: 0, rx: 0, ry: 0, rz: 0};
@@ -88,9 +89,9 @@ export const shake = (f: number): Cam => {
 		}
 		const p = impulse(t) * h.s;
 		const [dx, dy, dr] = DIRS[h.n % 4];
-		c.x += 20 * dx * p;
-		c.y += 14 * dy * p;
-		c.z += 70 * p;
+		c.x += 30 * dx * p;
+		c.y += 22 * dy * p;
+		c.z += 80 * p;
 		c.rz += 2.6 * dr * p;
 	}
 	return c;
