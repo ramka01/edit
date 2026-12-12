@@ -56,11 +56,13 @@ const SceneView: React.FC<{f: number}> = ({f}) => {
 	}
 };
 
-// everything the camera sees: rendered 12 times per frame by <CameraMotionBlur> at sub-frame times
+// everything the camera sees: rendered 12 times per frame by <CameraMotionBlur> at sub-frame times.
+// Each sample is an isolated layer, so the world needs its own opaque black backdrop: otherwise the
+// overlay grain has nothing to blend with while the intro fades in and shows up as flat grey noise.
 const World: React.FC = () => {
 	const f = useCurrentFrame();
 	return (
-		<AbsoluteFill>
+		<AbsoluteFill style={{backgroundColor: 'black'}}>
 			<SceneView f={f} />
 			<Dither f={f} />
 		</AbsoluteFill>
