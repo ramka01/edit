@@ -7,14 +7,21 @@ Structure is reverse-engineered from the reference edit:
   * 2.13-14.80  4 passes of an 8-beat loop (190 frames @60fps = 3.1667 s each):
                 hero close-up (teal neon stripes) -> radial whip -> back shot -> strobe ->
                 B&W face with growing magenta grunge + lyric -> radial whip -> full-body
-                cut-out on magenta/grey grunge -> diagonal whip -> cut-out on a magenta
+                cut-out on magenta/grey grunge -> X whip -> cut-out on a magenta
                 wedge -> whip -> goggles close-up -> spin/glitch -> small framed insert ->
                 strobe -> next pass
   * 14.50-20.43 accelerating zoom-out/spin with radial blur into black, audio fade.
 
-Motion blur is produced by temporal super-sampling of the camera transform inside a
-360-degree shutter, so blur length is exactly proportional to the instantaneous speed
-of zoom / pan / rotation (sharp when the camera stops, streaked at whip peaks).
+Animation physics:
+  * every whip is one continuous move shared by both shots: 3-frame acceleration before
+    the cut -> peak speed on the first 2-3 frames after it -> exponential deceleration
+    (1 - exp(-6 t)) over 11 frames; between hits a constant 0.55-0.95 px/frame drift.
+  * main whips are X shifts with a light speed-coupled Z push; edges are mirrored
+    (BORDER_REFLECT_101, Motion Tile), so a whip never exposes black bars.
+  * directional motion blur = temporal super-sampling of the camera inside a 180-degree
+    shutter (INTER_CUBIC), so streak length is exactly proportional to instantaneous speed.
+  * shakes are damped impulse pendulums (X/Y + up to 2 deg roll) on beats and kicks.
+  * black strobes are exactly 2 frames (33 ms) at the drops and before hard scene changes.
 
 Usage:  python3 render_edit.py [--frames a:b] [--still f1,f2,...] [--out output.mp4]
 """
@@ -84,29 +91,12 @@ GREY = hex_bgr("#4D5052")
 SWATCHES = [TEAL, MAG2, PURPLE, ORANGE]
 
 # ----------------------------------------------------------------------------- easing
-C1 = 1.70158
-
-
 def clamp01(u):
     return 0.0 if u < 0 else (1.0 if u > 1 else u)
 
 
-def ease_in_expo(u, k=7.0):     # exit: explosive acceleration (extrapolates for u > 1)
+def ease_in_expo(u, k=7.0):     # outro: explosive acceleration (extrapolates for u > 1)
     return 0.0 if u <= 0 else 2.0 ** (k * u - k)
-
-
-def ease_out_back(u, s=1.2):    # entry: fast start, soft landing with a slight overshoot
-    if u >= 1:
-        return 1.0
-    c3 = s + 1.0
-    v = u - 1.0
-    return 1.0 + c3 * v ** 3 + s * v ** 2
-
-
-def ease_out_back_d0(s=1.2):    # d/du ease_out_back at u = 0
-    return s + 3.0
-
-
 
 
 def ease_out_cubic(u):
@@ -119,29 +109,85 @@ def ease_in_cubic(u):
     return u ** 3
 
 
-def ease_in_out_sine(u):
-    u = clamp01(u)
-    return 0.5 - 0.5 * math.cos(math.pi * u)
-
-
 def smoothstep(e0, e1, x):
     t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+# ----------------------------------------------------------------------------- velocity graph
+# One transition = one continuous move shared by the outgoing and the incoming shot.
+# tau is measured in frames from the first frame of the incoming shot (black strobe
+# frames between the shots are "outside time", so the move is seamless across them).
+#   tau in (-3.5, -0.5]  : 3 visible frames of fast acceleration on the outgoing shot
+#   tau in (-0.5,  2.5]  : peak speed on the first 2-3 frames after the cut
+#   tau >  2.5           : exponential deceleration, position ~ 1 - exp(-6 t), t = 0..1
+#                          over DEC frames (velocity is continuous at the hand-over)
+ACC_FR = 3.0
+T_A0 = -0.5 - ACC_FR
+DEC_FR = 11.0
+V_CUT = 0.75          # normalised speed at both ends of the peak plateau
+P_ACC = 1.6           # acceleration curve exponent
+_I_ACC = V_CUT * ACC_FR / (P_ACC + 1)
+_I_PK = 3.0 - (1 - V_CUT) / 2.25 * (1.5 ** 3 * 2) / 3.0
+_I_TAIL = V_CUT * DEC_FR / 6.0
+C_TOT = _I_ACC + _I_PK + _I_TAIL        # area under vel(): frames at peak speed
+
+
+def vel(tau):
+    """normalised speed (peak = 1)"""
+    if tau <= T_A0:
+        return 0.0
+    if tau <= -0.5:
+        return V_CUT * ((tau - T_A0) / ACC_FR) ** P_ACC
+    if tau <= 2.5:
+        return 1.0 - (1 - V_CUT) * ((tau - 1.0) / 1.5) ** 2
+    return V_CUT * math.exp(-6.0 * (tau - 2.5) / DEC_FR)
+
+
+def travel(tau):
+    """normalised distance covered (0 -> 1), integral of vel()"""
+    if tau <= T_A0:
+        return 0.0
+    if tau <= -0.5:
+        return _I_ACC * ((tau - T_A0) / ACC_FR) ** (P_ACC + 1) / C_TOT
+    if tau <= 2.5:
+        x = tau - 1.0
+        pk = (tau + 0.5) - (1 - V_CUT) / 2.25 * (x ** 3 + 1.5 ** 3) / 3.0
+        return (_I_ACC + pk) / C_TOT
+    return (_I_ACC + _I_PK + _I_TAIL * (1.0 - math.exp(-6.0 * (tau - 2.5) / DEC_FR))) / C_TOT
+
+
+class Tr:
+    """a whip between two shots. vp = peak speed per frame in channel units
+    (pan: px, zoom: log-scale, spin: degrees). D = total distance of the move."""
+    def __init__(self, kind, vp, sign=1.0, zs=0.0, zd=0.0, rot=0.0, anchor=None, creep=0.0):
+        self.kind, self.vp, self.sign = kind, vp, sign
+        self.D = vp * C_TOT
+        self.zs = zs          # speed-coupled Z push (log-scale at peak speed)
+        self.zd = zd          # zoom-through travelling with the move (log-scale over D)
+        self.rot = rot        # rotation travelling with a zoom move (degrees over D)
+        self.anchor = anchor  # zoom about this point and pull it to the centre (intro)
+        self.creep = creep    # slow exponential pre-roll before the burst (intro)
 
 
 # ----------------------------------------------------------------------------- timeline
 PASS0 = 128          # 2.1333 s  (frame of the first stable close-up)
 PERIOD = 190         # 3.1667 s per 8-beat loop
 BEAT0, BEAT = 2.1454, 0.39880   # beat grid fitted to librosa beat track (150.4 bpm)
+NB = 2               # black strobe = exactly 2 frames @60 fps (33 ms)
+OUTRO_START, OUTRO_FR, BLACK_FROM = 870, 18, 888
+
+PAN_V = 150.0        # px / frame at the whip peak
+ZOOM_V = 0.17        # log-scale / frame at the zoom-whip peak
 
 
 class Seg:
     def __init__(self, a, b, kind, **kw):
         self.a, self.b, self.kind = a, b, kind
-        self.entry = kw.pop("entry", None)      # (type, frames, amount)
-        self.exit = kw.pop("exit", None)
-        self.strobe = kw.pop("strobe", "")      # codes for the last len(strobe) frames
+        self.out = kw.pop("out", None)          # Tr into the next segment
+        self.nb = kw.pop("nb", 0)               # black strobe frames at the end of the segment
         self.border = kw.pop("border", cv2.BORDER_REFLECT_101)
+        self.tin = None
         self.kw = kw
 
     @property
@@ -152,55 +198,58 @@ class Seg:
     def t1(self):
         return self.b / FPS
 
+    @property
+    def lead(self):                              # content clock offset (frames)
+        return self.kw.get("lead", 0)
+
 
 def build_timeline():
     S = []
-    # ---- intro: dark atmos shot, push-in, exponential whip-zoom, strobe into the drop
-    S.append(Seg(0, 124, "intro", exit=("zoom", 14, math.log(4.2)), strobe="bf",
-                 exit_end=122, anchor=(0.43 * W, 0.30 * H)))
+    CON = cv2.BORDER_CONSTANT
+    # ---- intro: dark atmos shot, exponential creep from 1.80 s, burst, 2 black frames, drop
+    S.append(Seg(0, 124, "intro", nb=NB,
+                 out=Tr("zoom", 0.22, rot=6.0, anchor=(0.43 * W, 0.30 * H), creep=0.10)))
     for k in range(4):
         B = PASS0 + PERIOD * k
         odd = k % 2 == 1
-        a0 = 124 if k == 0 else B
+        a0 = B - 4                         # 124 for k = 0; previous insert ends 4 frames early
         cl = "bottle" if odd else "grin"
-        S.append(Seg(a0, B + 24, "closeup", clip=cl, k=k,
-                     src0={"grin": 10.47 if k == 0 else 10.52, "bottle": 3.38 if k == 1 else 3.43}[cl],
-                     entry=("zoom", 16 if k == 0 else 12, 0.85 if k == 0 else 0.6),
-                     exit=("zoom", 5, math.log(2.6)), slices=8 if k == 0 else 4))
-        S.append(Seg(B + 24, B + 44, "back", k=k, src0=9.80 if not odd else 9.84,
-                     entry=("zoom", 10, 0.5), strobe="bppb"))
-        S.append(Seg(B + 44, B + 70, "face", clip="angry" if odd else "eyes", k=k,
+        # bottle: source frames 101-103 are a dissolve/flash, start on the clean frame 104
+        S.append(Seg(a0, B + 24, "closeup", clip=cl, k=k, lead=4 if cl == "grin" and k else 0,
+                     src0={"grin": 10.47 if k == 0 else 10.52, "bottle": 3.47 if k == 1 else 3.48}[cl],
+                     slices=8 if k == 0 else 4,
+                     out=Tr("zoom", ZOOM_V, rot=-4.0)))
+        S.append(Seg(B + 24, B + 42, "back", k=k, src0=9.80 if not odd else 9.84, nb=NB,
+                     out=Tr("pan", PAN_V, sign=-1.0, zs=0.10)))
+        S.append(Seg(B + 42, B + 70, "face", clip="angry" if odd else "eyes", k=k, lead=2,
                      src0=26.17 if odd else 13.07,
-                     entry=("pan", 12, (1.0, 0.0), 360), exit=("zoom", 5, math.log(2.4))))
+                     out=Tr("zoom", ZOOM_V, rot=4.0)))
         S.append(Seg(B + 70, B + 94, "full", k=k, variant="grey" if odd else "mag",
                      who="arm" if odd else "fan1", src0=2.27,
-                     entry=("zoom", 10, 0.40), exit=("pan", 5, (0.62, -0.78), 900),
-                     border=cv2.BORDER_CONSTANT))
+                     out=Tr("pan", PAN_V, sign=-1.0, zs=0.10)))
         if k == 2:
             # extra beat: small framed insert lands on the 10.52 s beat (~10.5 s)
             S.append(Seg(B + 94, B + 118, "sit", k=k, who="fan2",
-                         entry=("pan", 16, (0.62, -0.78), 420), exit=("pan", 4, (0.0, -1.0), 700),
-                         border=cv2.BORDER_CONSTANT))
-            S.append(Seg(B + 118, B + 144, "insert", k=k, clip="armp", src0=2.72,
-                         entry=("pan", 10, (0.0, -1.0), 420), exit=("pan", 5, (-1.0, 0.0), 1000),
-                         border=cv2.BORDER_CONSTANT))
+                         out=Tr("pan", PAN_V, sign=-1.0, zs=0.10)))
+            S.append(Seg(B + 118, B + 144, "insert", k=k, clip="armp", src0=2.72, border=CON,
+                         out=Tr("pan", PAN_V, sign=1.0, zs=0.10)))
         else:
             S.append(Seg(B + 94, B + 144, "sit", k=k, who="fan3" if odd else "fan2",
-                         entry=("pan", 16, (0.62, -0.78), 420), exit=("pan", 5, (-1.0, 0.0), 1000),
-                         pulse=True, border=cv2.BORDER_CONSTANT))
+                         out=Tr("pan", PAN_V, sign=1.0, zs=0.10)))
         S.append(Seg(B + 144, B + 166, "goggles", k=k, src0=[4.05, 4.62, 4.36, 4.08][k],
-                     entry=("pan", 10, (-1.0, 0.0), 400),
-                     exit=("spin", 5, 70.0) if not odd else None, vhs=(k == 1)))
+                     vhs=(k == 1), glitch_out=odd,
+                     out=Tr("spin", 16.0, sign=-1.0, zd=0.55) if not odd else Tr("zoom", 0.07)))
         if k < 3:
-            S.append(Seg(B + 166, B + 190, "insert", k=k, clip="hood",
-                         src0=[6.20, 6.62, 7.05][k],
-                         entry=("spin", 12, 70.0) if not odd else ("zoom", 8, 0.35),
-                         strobe="bbppbb", vhs=(k == 1), glitch_in=odd,
-                         border=cv2.BORDER_CONSTANT))
+            S.append(Seg(B + 166, B + 186, "insert", k=k, clip="hood", nb=NB,
+                         src0=[6.20, 6.62, 7.05][k], vhs=(k == 1), glitch_in=odd, border=CON,
+                         out=Tr("zoom", ZOOM_V, rot=-3.0)))
         else:
             S.append(Seg(B + 166, NF, "insert", k=k, clip="hood", src0=7.00,
-                         entry=("zoom", 8, 0.35), exit=("outro", 18, None), exit_start=870,
-                         glitch_in=True, border=cv2.BORDER_CONSTANT))
+                         glitch_in=True, outro=True, border=CON))
+    for i, s in enumerate(S):
+        s.idx = i
+        if s.out is not None:
+            S[i + 1].tin = s.out
     return S
 
 
@@ -214,101 +263,124 @@ def seg_at(f):
     return len(TL) - 1, TL[-1]
 
 
+# ----------------------------------------------------------------------------- shakes
+# damped impulse pendulum: sharp push -> elastic rebound the other way -> decays in ~12 fr
+SHK_T, SHK_DECAY = 8.5, 4.0
+_pt = np.linspace(0, 20, 4001)
+_PEAK = float(np.max(np.exp(-_pt / SHK_DECAY) * np.sin(2 * math.pi * _pt / SHK_T)))
+SHK_PX, SHK_DEG = 14.0, 2.0        # peak translation / rotation at full strength
+KICKS = [(2.345, .82), (2.932, .81), (3.727, .63), (4.522, 1.0), (4.679, .54), (5.219, .57),
+         (5.323, .78), (6.118, .45), (7.715, .83), (7.814, .46), (8.429, .45), (8.516, .73),
+         (8.678, .47), (10.902, .88), (11.064, .5), (11.529, .71), (11.674, .65), (13.299, .7),
+         (14.095, .65), (14.896, .72)]
+
+
+def pendulum(tau):
+    if tau <= 0:
+        return 0.0
+    return math.exp(-tau / SHK_DECAY) * math.sin(2 * math.pi * tau / SHK_T) / _PEAK
+
+
+def build_hits():
+    cand = [(BEAT0 + n * BEAT, 0.55) for n in range(40)]
+    cand += [(t, 0.5 + 0.5 * s) for t, s in KICKS if s >= 0.45]
+    cand = sorted((t * FPS, s) for t, s in cand if 2.2 <= t <= 14.4)
+    keep = []
+    for fh, s in cand:
+        _, seg = seg_at(int(fh))
+        if seg.tin is not None and fh - seg.a < 5.5:          # still inside the whip tail
+            continue
+        if seg.kind == "intro" or seg.kw.get("outro"):
+            continue
+        if seg.out is not None and (seg.b - seg.nb + T_A0) - fh < 4.0:   # whip already coming
+            continue
+        if keep and fh - keep[-1][0] < 9.0:                   # dedupe (0.15 s), keep stronger
+            if s > keep[-1][1]:
+                keep[-1] = (fh, s)
+            continue
+        keep.append((fh, s))
+    hits = []
+    for n, (fh, s) in enumerate(keep):
+        ang = n * 2.39996 + 0.6                              # golden-angle push directions
+        hits.append((fh, s, math.cos(ang), math.sin(ang), 1.0 if n % 2 == 0 else -1.0))
+    return hits
+
+
+HITS = build_hits()
+
+
+def shake(fl):
+    dx = dy = dr = 0.0
+    for fh, s, cx, cy, rs in HITS:
+        tau = fl - fh
+        if tau <= 0 or tau > 24:
+            continue
+        p = pendulum(tau) * s
+        dx += SHK_PX * cx * p
+        dy += SHK_PX * cy * p
+        dr += SHK_DEG * rs * p
+    return dx, dy, dr
+
+
 # ----------------------------------------------------------------------------- camera
-def drift(t):
-    """subtle handheld micro-float, never fully still"""
-    tx = 6.0 * math.sin(2 * math.pi * 0.31 * t + 1.0) + 2.6 * math.sin(2 * math.pi * 0.77 * t + 2.1)
-    ty = 5.0 * math.sin(2 * math.pi * 0.27 * t + 0.4) + 2.2 * math.sin(2 * math.pi * 0.63 * t + 1.3)
-    rot = 0.32 * math.sin(2 * math.pi * 0.19 * t + 0.3) + 0.12 * math.sin(2 * math.pi * 0.53 * t)
-    ls = 0.006 * math.sin(2 * math.pi * 0.23 * t + 1.1)
+BASE_LS = math.log(1.10)     # overscan so drift + shakes never expose an edge
+
+
+def seg_drift(seg):
+    """constant slow drift, 0.55-0.95 px/frame, never a dead freeze"""
+    ang = seg.idx * 2.39996 + 0.9
+    sp = 0.5 if seg.kind == "intro" else 0.55 + 0.40 * ((seg.idx * 0.618034) % 1.0)
+    return sp * math.cos(ang), sp * math.sin(ang), 0.5 * (seg.a + min(seg.b, BLACK_FROM))
+
+
+def _apply_tr(tr, p, v, c):
+    """p: signed progress in units of D (outgoing 0 -> +x, incoming -(1-x) -> 0); v: speed"""
+    ls, rot, tx, ty = c
+    if tr.kind == "pan":
+        tx += tr.sign * tr.D * p
+        ls += tr.zs * v
+    elif tr.kind == "zoom":
+        ls += tr.D * p
+        rot += tr.rot * p
+    elif tr.kind == "spin":
+        rot += tr.sign * tr.D * p
+        ls += tr.zd * p
     return ls, rot, tx, ty
-
-
-CUT_TIMES = sorted({s.t0 for s in TL})
-
-
-def beat_pulse(t):
-    """small zoom punch on beats that do not coincide with a cut"""
-    v = 0.0
-    n0 = int((t - BEAT0) / BEAT) - 1
-    for n in (n0, n0 + 1, n0 + 2):
-        tb = BEAT0 + n * BEAT
-        if tb > t or tb < 2.3 or tb > 14.4:
-            continue
-        if min(abs(tb - c) for c in CUT_TIMES) < 0.12:
-            continue
-        d = t - tb
-        att = 1.0 - math.exp(-d / 0.018)
-        v += 0.028 * att * math.exp(-d / 0.16)
-    return v
 
 
 def camera(seg, t):
     """returns (log_scale, rot_deg, tx, ty) for segment seg at absolute time t (sub-frame ok)"""
-    ls, rot, tx, ty = drift(t)
-    ls += math.log(1.075)                       # base overscan so drift never shows edges
-    # slow push-ins
-    tl = t - seg.t0
-    dur = seg.t1 - seg.t0
-    if seg.kind == "intro":
-        ls += 0.07 * ease_in_out_sine(tl / 1.8)
-    elif seg.kind in ("full", "sit", "face"):
-        ls += 0.045 * (tl / max(dur, 1e-3))
-    elif seg.kind == "back":
-        ls += 0.05 * (tl / max(dur, 1e-3))
-    if seg.kw.get("pulse"):
-        ls += beat_pulse(t)
-
-    # entry: incoming shot keeps the inertia of the outgoing whip, settles with overshoot
-    if seg.entry:
-        typ, nfr, amt = seg.entry[0], seg.entry[1], seg.entry[2:]
-        u = (t - seg.t0) / (nfr / FPS)
-        e = 1.0 - ease_out_back(u, 1.25)
-        if typ == "zoom":
-            ls += -amt[0] * e
-        elif typ == "pan":
-            (dx, dy), dist = amt
-            tx += dx * dist * e
-            ty += dy * dist * e
-            ls += 0.42 * max(e, 0.0)     # whip-zoom: overscan so the pan never exposes edges
-        elif typ == "spin":
-            rot += amt[0] * e
-            ls += -0.55 * e
-    # exit: explosive exponential acceleration
-    if seg.exit:
-        typ, nfr, amt = seg.exit[0], seg.exit[1], seg.exit[2:]
-        end = seg.kw.get("exit_end", seg.b) / FPS
-        start = seg.kw.get("exit_start", None)
-        if start is not None:
-            st = start / FPS
-            u = (t - st) / (nfr / FPS)
-        else:
-            u = (t - (end - nfr / FPS)) / (nfr / FPS)
-        e = ease_in_expo(u)
-        if typ == "zoom":
-            anchor = seg.kw.get("anchor")
-            if anchor:   # zoom about a point of interest and pull it to the centre
-                s_base = math.exp(ls)
-                px, py = anchor[0] - CXY[0], anchor[1] - CXY[1]
-                grow = s_base * (math.exp(amt[0] * e) - 1.0)
-                pull = s_base * min(1.0, e * 2.5)
-                tx -= (grow + pull) * px
-                ty -= (grow + pull) * py
-            ls += amt[0] * e
-            rot += 2.5 * e
-        elif typ == "pan":
-            (dx, dy), dist = amt
-            tx -= dx * dist * e
-            ty -= dy * dist * e
-            ls += 0.30 * e
-        elif typ == "spin":
-            rot -= amt[0] * e
-            ls += 0.55 * e
-        elif typ == "outro":
-            e = ease_in_expo(min(u, 1.0), 6.0) if u > 0 else 0.0
-            ls -= 3.2 * e
-            rot -= 220.0 * e
-    return ls, rot, tx, ty
+    fl = t * FPS
+    vx, vy, mid = seg_drift(seg)
+    sx, sy, sr = shake(fl)
+    c = (BASE_LS, sr, vx * (fl - mid) + sx, vy * (fl - mid) + sy)
+    if seg.tin is not None:                                  # incoming: peak, then expo tail
+        tau = fl - seg.a
+        c = _apply_tr(seg.tin, travel(tau) - 1.0, vel(tau), c)
+    tr = seg.out
+    if tr is not None:                                       # outgoing: 3-frame burst
+        tau = fl - (seg.b - seg.nb)
+        x = travel(tau)
+        if tr.creep:                                         # intro: exponential creep from 1.80 s
+            u = (fl - 108.0) / (seg.b - seg.nb - 108.0)
+            x += tr.creep * ease_in_expo(min(u, 1.2), 5.0) / tr.D
+        ls, rot, tx, ty = c
+        if tr.anchor is not None and x > 0:                  # zoom about the figure, pull it in
+            s0 = math.exp(ls)
+            px, py = tr.anchor[0] - CXY[0], tr.anchor[1] - CXY[1]
+            grow = s0 * (math.exp(tr.D * x) - 1.0)
+            pull = s0 * min(1.0, 3.0 * x)
+            tx -= (grow + pull) * px
+            ty -= (grow + pull) * py
+            c = (ls, rot, tx, ty)
+        c = _apply_tr(tr, x, vel(tau), c)
+    if seg.kw.get("outro"):                                  # accelerating zoom-out + spin to black
+        u = (fl - OUTRO_START) / OUTRO_FR
+        if u > 0:
+            e = ease_in_expo(min(u, 1.0), 6.0)
+            ls, rot, tx, ty = c
+            c = (ls - 3.2 * e, rot - 220.0 * e, tx, ty)
+    return c
 
 
 def cam_matrix(c):
@@ -326,33 +398,37 @@ def _apply(M, x, y):
     return M[0, 0] * x + M[0, 1] * y + M[0, 2], M[1, 0] * x + M[1, 1] * y + M[1, 2]
 
 
-def warp_motion_blur(img, seg, t, shutter=1.0):
-    """temporal super-sampling of the camera: blur length proportional to velocity"""
+SHUTTER = 0.5      # 180-degree shutter: streak length = 0.5 x per-frame displacement
+
+
+def warp_motion_blur(img, seg, t, shutter=SHUTTER):
+    """directional motion blur by temporal super-sampling of the camera inside the shutter:
+    streak length is exactly proportional to the instantaneous velocity of every pixel.
+    Returns (frame, per-frame speed in px of the fastest pixel)."""
     ta, tb = t - 0.5 * shutter / FPS, t + 0.5 * shutter / FPS
     Ma, Mb = cam_matrix(camera(seg, ta)), cam_matrix(camera(seg, tb))
-    # displacement of every output pixel over the shutter (coarse grid)
     Mai = cv2.invertAffineTransform(Ma)
     sx, sy = _apply(Mai, _GX, _GY)
     bx, by = _apply(Mb, sx, sy)
     disp = np.hypot(bx - _GX, by - _GY)
     dmax = float(disp.max())
-    K = int(np.clip(math.ceil(dmax / 2.5), 1, 72))
+    K = int(np.clip(math.ceil(dmax / 1.25), 1, 96))
     if K == 1:
         M = cam_matrix(camera(seg, t))
-        return cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_CUBIC, borderMode=seg.border), 0.0
+        return cv2.warpAffine(img, M, (W, H), flags=cv2.INTER_CUBIC, borderMode=seg.border), dmax / shutter
     acc = np.zeros_like(img)
     for i in range(K):
         ti = ta + (tb - ta) * (i + 0.5) / K
-        acc += cv2.warpAffine(img, cam_matrix(camera(seg, ti)), (W, H), flags=cv2.INTER_LINEAR,
+        acc += cv2.warpAffine(img, cam_matrix(camera(seg, ti)), (W, H), flags=cv2.INTER_CUBIC,
                               borderMode=seg.border)
     acc /= K
     step = dmax / K
-    if step > 1.2:   # fill the gaps between discrete samples where the trail is long
+    if step > 1.2:   # sample cap reached: fill gaps between discrete samples on long trails
         local = cv2.resize(disp / K, (W, H), interpolation=cv2.INTER_LINEAR)
         wgt = np.clip((local - 1.0) / 2.0, 0, 1)[..., None]
         bl = cv2.GaussianBlur(acc, (0, 0), step * 0.6)
         acc = acc * (1 - wgt) + bl * wgt
-    return acc, dmax
+    return acc, dmax / shutter
 
 
 # ----------------------------------------------------------------------------- textures
@@ -672,7 +748,7 @@ def lyric_variant(ctx, tl, t_on, mag=False):
 
 def content(ctx, seg, t):
     """the un-transformed layer of a segment at absolute time t (float32 BGR)"""
-    tl = t - seg.t0
+    tl = t - seg.t0 - seg.lead / FPS     # content clock (unchanged when a cut moves earlier)
     kw = seg.kw
     tex = ctx.tex
     if seg.kind == "intro":
@@ -750,7 +826,8 @@ def content(ctx, seg, t):
         wedge = tex.wedge
         drift_px = 30.0 * ease_out_cubic(tl / 0.8)
         Mw = np.float32([[1, 0, -drift_px], [0, 1, drift_px * 0.6]])
-        wedge = cv2.warpAffine(wedge, Mw, (W, H), borderMode=cv2.BORDER_REFLECT_101)
+        wedge = np.clip(cv2.warpAffine(wedge, Mw, (W, H), flags=cv2.INTER_CUBIC,
+                                       borderMode=cv2.BORDER_REFLECT_101), 0, 1)
         out = (MAG[None, None, :] * (1 + tex.paint[..., None])) * wedge[..., None]
         out = np.ascontiguousarray(out, dtype=np.float32)
         # ghost (double exposure) of the previous full-body cut-out drifting out on the left
@@ -759,8 +836,8 @@ def content(ctx, seg, t):
             ga = 0.30 * (1 - ease_out_cubic(tl / 0.55))
             if ga > 0.005:
                 Mg = np.float32([[0.92, 0, -300 - 80 * tl], [0, 0.92, 40]])
-                gr = cv2.warpAffine(prev[0], Mg, (W, H))
-                gaa = cv2.warpAffine(prev[1], Mg, (W, H))[..., None] * ga
+                gr = cv2.warpAffine(prev[0], Mg, (W, H), flags=cv2.INTER_CUBIC)
+                gaa = np.clip(cv2.warpAffine(prev[1], Mg, (W, H), flags=cv2.INTER_CUBIC), 0, 1)[..., None] * ga
                 out = out * (1 - gaa) + gr * gaa
         rgb, a = ctx.fan[kw["who"] + "_sit"]
         a3 = a[..., None]
@@ -859,17 +936,17 @@ def render_core(ctx, si, f):
     seg = TL[si]
     t = f / FPS
     img = content(ctx, seg, t)
-    out, dmax = warp_motion_blur(img, seg, t)
+    out, vmax = warp_motion_blur(img, seg, t)
     if seg.kind == "intro":           # exposure ramps up with the whip-zoom
         u = (f - (122 - 14)) / 14.0
         if u > 0:
             out = out * (1.0 + 2.2 * ease_in_expo(u, 6.0))
-    if seg.kind == "insert" and seg.exit and seg.exit[0] == "outro":
-        u = (f - seg.kw["exit_start"]) / seg.exit[1]
+    if seg.kw.get("outro"):
+        u = (f - OUTRO_START) / OUTRO_FR
         if u > 0:
             out = out * (1.0 - ease_in_cubic(u) ** 0.7)
     # exposure bloom at whip peaks (speed-driven)
-    sp = float(np.clip((dmax - 30.0) / 420.0, 0, 1))
+    sp = float(np.clip((vmax - 30.0) / 420.0, 0, 1))
     if sp > 0:
         out = out * (1 + 0.45 * sp) + 0.05 * sp
     return out
@@ -877,22 +954,13 @@ def render_core(ctx, si, f):
 
 def render_frame(ctx, f):
     t = f / FPS
-    if f >= 888:                                  # outro finished -> pure black
+    if f >= BLACK_FROM:                           # outro finished -> pure black
         return np.zeros((H, W, 3), np.uint8)
     si, seg = seg_at(f)
-    rng = np.random.default_rng(1000 + f)
-    # strobe codes: b = black, p = dim preview of next shot, f = flash preview
-    code = ""
-    if seg.strobe and f >= seg.b - len(seg.strobe):
-        code = seg.strobe[f - (seg.b - len(seg.strobe))]
-    if code == "b":
+    if seg.nb and f >= seg.b - seg.nb:            # black strobe: exactly 2 pure black frames
         return np.zeros((H, W, 3), np.uint8)
-    if code in ("p", "f"):
-        nxt = TL[si + 1]
-        out = render_core(ctx, si + 1, nxt.a)
-        out = out * 0.55 if code == "p" else np.clip(out * 1.5 + 0.12, 0, 1.3)
-    else:
-        out = render_core(ctx, si, f)
+    rng = np.random.default_rng(1000 + f)
+    out = render_core(ctx, si, f)
 
     tl = t - seg.t0
     # --- screen-space overlays / fx
@@ -907,7 +975,7 @@ def render_frame(ctx, f):
         if 116 <= f < 122:
             out = blocks(out, rng, 9, 90)
             out = rgb_split(out, 6)
-    if seg.kind == "closeup" and code == "":
+    if seg.kind == "closeup":
         n = seg.kw["slices"]
         fr_in = f - seg.a
         if fr_in < n:
@@ -920,18 +988,18 @@ def render_frame(ctx, f):
         for i, c in enumerate(SWATCHES):
             x0, y0 = 24 + 30 * i, 23
             out[y0:y0 + 21, x0:x0 + 21] = c
-    if seg.kw.get("vhs") and code == "":
+    if seg.kw.get("vhs"):
         fr_in = f - seg.a
         on = (fr_in % 7) in (0, 1, 4) or seg.kind == "insert"
         if on:
             out = vhs(out, rng, 0.9 if seg.kind == "insert" else 0.55)
-    if seg.kind == "insert" and seg.kw.get("glitch_in") and code == "":
+    if seg.kind == "insert" and seg.kw.get("glitch_in"):
         fr_in = f - seg.a
         if fr_in < 2:
             out = glitch_flash(out, rng)
         elif fr_in < 5:
             out = slices(rgb_split(out, 6), rng, 5, 50)
-    if seg.kind == "goggles" and seg.exit is None and f >= seg.b - 2:
+    if seg.kind == "goggles" and seg.kw.get("glitch_out") and f >= seg.b - 2:
         out = glitch_flash(out, rng)            # odd passes: white glitch hit into the insert
 
     out = np.clip(out, 0, 1)
